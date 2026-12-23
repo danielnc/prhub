@@ -1,6 +1,6 @@
 //! The only module that talks to GitHub: batched GraphQL reads plus two small REST calls, rate-limit aware.
 
-use crate::commits::{CommitRef, alias_query as commit_alias_query};
+use crate::commits::{CommitRef, DeployRun, alias_query as commit_alias_query};
 use crate::refs::PrRef;
 use crate::util::{RunError, dig, run_timeout, s, take, truthy};
 use serde::{Deserialize, Serialize};
@@ -348,6 +348,8 @@ pub trait Api: Sync {
     /// Whether commit `newer` contains `sha`.
     fn contains(&self, owner: &str, repo: &str, sha: &str, newer: &str, token: &str) -> Result<bool, GhError>;
     fn run_state(&self, owner: &str, repo: &str, run: &str, token: &str) -> Result<RunState, GhError>;
+    /// The latest runs of one workflow (its file name), newest first.
+    fn deploy_runs(&self, owner: &str, repo: &str, workflow: &str, token: &str) -> Result<Vec<DeployRun>, GhError>;
 }
 
 pub struct GitHub<T: Transport = Ureq> {
@@ -470,6 +472,25 @@ impl<T: Transport> Api for GitHub<T> {
         let conclusion = d["conclusion"].as_str().unwrap_or("").to_uppercase();
         Ok((Some(status), (!conclusion.is_empty()).then_some(conclusion)))
     }
+
+    fn deploy_runs(&self, owner: &str, repo: &str, workflow: &str, token: &str) -> Result<Vec<DeployRun>, GhError> {
+        let url = format!("https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow}/runs?per_page=30");
+        let d = rest_get(&self.t, &url, token, workflow)?;
+        let runs =
+            d["workflow_runs"].as_array().ok_or_else(|| GhError::new(format!("{workflow}: no runs in reply")))?;
+        Ok(runs
+            .iter()
+            .filter_map(|r| {
+                Some(DeployRun {
+                    id: r["id"].as_u64()?.to_string(),
+                    sha: s(r, &["head_sha"])?,
+                    at: s(r, &["created_at"])?,
+                    status: s(r, &["status"]).map(|x| x.to_uppercase()),
+                    conclusion: s(r, &["conclusion"]).map(|x| x.to_uppercase()),
+                })
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -576,6 +597,26 @@ pub(crate) mod tests {
         g.t.status(403, "You have exceeded a secondary rate limit", Some("1791750000"));
         let e = g.contains("acme", "api", "aaa", "bbb", "t").unwrap_err();
         assert!(e.rate_limited && e.reset_at.as_deref() == Some("1791750000")); // REST keeps the reset too
+    }
+
+    #[test]
+    fn deploy_runs_are_read_by_workflow_file() {
+        let g = gh();
+        g.t.ok(json!({"workflow_runs": [
+            {"id": 9, "head_sha": "bbb", "created_at": "2026-10-10T13:00:00Z", "status": "in_progress", "conclusion": null},
+            {"id": 8, "head_sha": "aaa", "created_at": "2026-10-10T12:00:00Z", "status": "completed", "conclusion": "success"},
+            {"id": 7}]}));
+        let runs = g.deploy_runs("acme", "api", "deploy.yml", "t").unwrap();
+        let read: Vec<_> = runs.iter().map(|r| (r.id.as_str(), r.sha.as_str(), r.conclusion.as_deref())).collect();
+        assert_eq!(read, vec![("9", "bbb", None), ("8", "aaa", Some("SUCCESS"))]);
+        assert_eq!(runs[0].status.as_deref(), Some("IN_PROGRESS"));
+        assert!(
+            g.t.calls.lock().unwrap()[0].1.ends_with("/repos/acme/api/actions/workflows/deploy.yml/runs?per_page=30")
+        );
+        g.t.status(404, "Not Found", None);
+        assert!(g.deploy_runs("acme", "api", "nope.yml", "t").unwrap_err().msg.starts_with("nope.yml HTTP 404"));
+        g.t.ok(json!({"message": "odd"}));
+        assert!(g.deploy_runs("acme", "api", "deploy.yml", "t").is_err());
     }
 
     #[test]

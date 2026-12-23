@@ -54,6 +54,20 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     /// mergeStateStatus values that count as ready for `done`.
     pub merge_states: Vec<String>,
+    /// owner/repo -> environment -> the workflow file whose runs deploy it.
+    pub deploy_workflows: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Config {
+    /// (environment, workflow file) pairs configured for a repository, whose name GitHub compares without case.
+    pub fn deploy_workflows_for(&self, owner: &str, repo: &str) -> Vec<(String, String)> {
+        let name = format!("{owner}/{repo}");
+        self.deploy_workflows
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(&name))
+            .flat_map(|(_, envs)| envs.iter().map(|(env, file)| (env.clone(), file.clone())))
+            .collect()
+    }
 }
 
 fn default_config() -> Value {
@@ -64,6 +78,7 @@ fn default_config() -> Value {
         "clone_roots": [],
         "aliases": {},
         "done": {"merge_states": ["CLEAN", "HAS_HOOKS"]},
+        "deploy_workflows": {},
     })
 }
 
@@ -88,16 +103,22 @@ pub fn load_config() -> Result<Config, String> {
     let strs = |v: &Value| -> Vec<String> {
         v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
     };
+    let str_map = |v: &Value| -> BTreeMap<String, String> {
+        v.as_object()
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default()
+    };
     Ok(Config {
         search: cfg["search"].as_str().unwrap_or("is:pr is:open author:@me").to_string(),
         interval: cfg["interval"].as_i64().unwrap_or(60),
         discover_every: cfg["discover_every"].as_i64().unwrap_or(180),
         clone_roots: strs(&cfg["clone_roots"]),
-        aliases: cfg["aliases"]
-            .as_object()
-            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
-            .unwrap_or_default(),
+        aliases: str_map(&cfg["aliases"]),
         merge_states: strs(&cfg["done"]["merge_states"]),
+        deploy_workflows: cfg["deploy_workflows"]
+            .as_object()
+            .map(|m| m.iter().map(|(repo, envs)| (repo.clone(), str_map(envs))).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -411,6 +432,15 @@ mod tests {
         assert_eq!(c.aliases.get("backend").map(String::as_str), Some("acme/api"));
         assert_eq!(c.merge_states, vec!["CLEAN"]);
         assert_eq!(c.clone_roots, vec!["~/code"]);
+        assert!(c.deploy_workflows_for("acme", "api").is_empty());
+        fs::write(
+            iso.dir.path().join("config.toml"),
+            "[deploy_workflows.\"Acme/api\"]\nproduction = \"deploy.yml\"\nstaging = 3\n",
+        )
+        .unwrap();
+        let c = load_config().unwrap();
+        assert_eq!(c.deploy_workflows_for("acme", "API"), vec![("production".to_string(), "deploy.yml".to_string())]);
+        assert!(c.deploy_workflows_for("acme", "web").is_empty());
         fs::write(iso.dir.path().join("config.toml"), "interval = [").unwrap();
         assert!(load_config().unwrap_err().contains("bad config"));
     }

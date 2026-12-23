@@ -9,6 +9,8 @@
 //!   plus commit statuses named like `deployed/<env>`. A deploy of a LATER commit counts when that commit contains this
 //!   one (the daemon asks GitHub's compare API once per new deployment), because a cancelled or batched deploy means
 //!   your own commit may never be deployed by itself.
+//! - a repo whose deploy workflow records no Deployment names that workflow in `[deploy_workflows]`; its runs are then
+//!   the only evidence for that environment, since the Deployments there may come from other services.
 
 use crate::refs::{RefResolver, re};
 use crate::util::{dig, s, take, truthy};
@@ -178,6 +180,9 @@ pub struct Env {
     pub last_success: Option<LastSuccess>,
     /// A deploy made after this commit whose run has not finished yet.
     pub deploying: bool,
+    /// Why the configured deploy workflow could not be read on the last poll (nothing counts as deployed meanwhile).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
     /// Whether a later commit's deploy contains this one (set by the daemon; absent until asked).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
@@ -263,6 +268,36 @@ pub fn summarize(repo_node: &Value) -> Option<CommitSummary> {
     let own = own_runs(&out);
     gate_deploys(&mut out, &own);
     Some(out)
+}
+
+/// One run of a repository's deploy workflow (see `[deploy_workflows]` in the config).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeployRun {
+    pub id: String,
+    pub sha: String,
+    pub at: String,
+    pub status: Option<String>,
+    pub conclusion: Option<String>,
+}
+
+/// Make the runs of the configured deploy workflow (newest first, as GitHub lists them) the only evidence for `env`,
+/// in place of any GitHub Deployments under that name. Cancelled runs are left out: one replaced in the queue never
+/// deployed anything, and the run that replaced it answers for this commit. `gate_deploys` then decides by run state.
+pub fn use_deploy_runs(s: &mut CommitSummary, env: &str, runs: &Result<Vec<DeployRun>, String>) {
+    s.envs.retain(|name, _| !name.eq_ignore_ascii_case(env));
+    let mut e = Env::default();
+    match runs {
+        Ok(runs) => {
+            for r in runs.iter().rev().filter(|r| r.conclusion.as_deref() != Some("CANCELLED")) {
+                if r.sha == s.oid {
+                    e.mine.push(("SUCCESS".into(), Some(r.id.clone())));
+                }
+                e.successes.push(Success { sha: Some(r.sha.clone()), at: Some(r.at.clone()), run: Some(r.id.clone()) });
+            }
+        }
+        Err(why) => e.unknown = Some(why.clone()),
+    }
+    s.envs.insert(env.to_string(), e);
 }
 
 /// The workflow run behind a deployment status (its log URL points at the job that deployed), or None.
@@ -593,7 +628,9 @@ pub fn one_line(r: &str, s: &CommitSummary, workflow: Option<&str>) -> String {
     }
     let mut deps = Vec::new();
     for (env, e) in &s.envs {
-        if e.this.as_deref() == Some("SUCCESS") || e.live == Some(true) {
+        if let Some(why) = &e.unknown {
+            deps.push(format!("{env}=unknown ({why})"));
+        } else if e.this.as_deref() == Some("SUCCESS") || e.live == Some(true) {
             let via = if e.this.as_deref() == Some("SUCCESS") {
                 String::new()
             } else {
@@ -955,6 +992,63 @@ pub(crate) mod tests {
         gate_deploys(&mut failed, &HashMap::from([("7".to_string(), (st("COMPLETED"), st("FAILURE")))]));
         assert!(before.envs["production"].deploying && !failed.envs["production"].deploying);
         assert_ne!(fingerprint(&before), fingerprint(&failed));
+    }
+
+    fn deploy_run(id: &str, sha: &str, at: &str, conclusion: Option<&str>) -> DeployRun {
+        let status = if conclusion.is_some() { "COMPLETED" } else { "IN_PROGRESS" };
+        DeployRun {
+            id: id.into(),
+            sha: sha.into(),
+            at: at.into(),
+            status: st(status),
+            conclusion: conclusion.and_then(st),
+        }
+    }
+
+    fn with_deploy_runs(node: Value, runs: Vec<DeployRun>) -> CommitSummary {
+        let mut s = sum(node);
+        let states = runs.iter().map(|r| (r.id.clone(), (r.status.clone(), r.conclusion.clone()))).collect();
+        use_deploy_runs(&mut s, "production", &Ok(runs));
+        gate_deploys(&mut s, &states);
+        s
+    }
+
+    #[test]
+    fn a_configured_deploy_workflow_replaces_the_deployments_of_other_services() {
+        let sidecar = (OID, "Production", "2026-10-10T11:00:00Z", "SUCCESS", None);
+        assert!(deploy_state(&sum(node(&[], &[], &[sidecar])), "production").0);
+        let s = with_deploy_runs(node(&[], &[], &[sidecar]), vec![]);
+        assert_eq!(deploy_state(&s, "production"), (false, None));
+        let at = "2026-10-10T12:00:00Z";
+        for (conclusion, live, this) in
+            [(None, false, "DEPLOYING"), (Some("SUCCESS"), true, "SUCCESS"), (Some("FAILURE"), false, "FAILURE")]
+        {
+            let s = with_deploy_runs(node(&[], &[], &[]), vec![deploy_run("9", OID, at, conclusion)]);
+            assert_eq!((deploy_state(&s, "production").0, s.envs["production"].this.as_deref()), (live, Some(this)));
+        }
+    }
+
+    #[test]
+    fn a_later_run_of_the_deploy_workflow_needs_a_containment_answer() {
+        let runs = vec![
+            deploy_run("11", LATER, "2026-10-10T13:00:00Z", Some("SUCCESS")),
+            deploy_run("10", OID, "2026-10-10T12:00:00Z", Some("CANCELLED")),
+        ];
+        let s = with_deploy_runs(node(&[], &[], &[]), runs);
+        assert_eq!(deploy_state(&s, "production"), (false, None)); // replaced in the queue: not a failed deploy
+        assert_eq!(needs_containment(&s), vec![("production".to_string(), LATER.to_string())]);
+        let running =
+            with_deploy_runs(node(&[], &[], &[]), vec![deploy_run("11", LATER, "2026-10-10T13:00:00Z", None)]);
+        assert!(running.envs["production"].deploying && needs_containment(&running).is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_deploy_workflow_is_unknown_not_deployed() {
+        let mut s = sum(node(&[], &[], &[(OID, "production", "2026-10-10T11:00:00Z", "SUCCESS", None)]));
+        use_deploy_runs(&mut s, "production", &Err("deploy.yml: HTTP 404".into()));
+        gate_deploys(&mut s, &RunStates::new());
+        assert_eq!(deploy_state(&s, "production"), (false, None));
+        assert!(one_line("acme/api@aaaaaaa", &s, None).contains("production=unknown (deploy.yml: HTTP 404)"));
     }
 
     #[test]

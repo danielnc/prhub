@@ -137,9 +137,11 @@ It works the same whatever a repository's workflow names, default branch or rele
   per new deployment through the compare API), so nightly releases, batched deploys and a cancelled deploy followed
   by a newer one all answer correctly. A workflow makes one Deployment per job that names the environment (build,
   migrate, deploy…), and GitHub marks each one successful when *its* job ends, so a Deployment made by a workflow run
-  counts only once that whole run has finished successfully; until then the environment shows `DEPLOYING`. If a
-  repository records no Deployments, use
-  `--until green --workflow <name of its deploy workflow>`.
+  counts only once that whole run has finished successfully; until then the environment shows `DEPLOYING`.
+- **A deploy workflow that records no Deployment** can be named in `[deploy_workflows]` (see
+  [Configuration](#configuration)). A successful run of it then deploys the commit it ran on and every commit that one
+  contains, and it is the only evidence for that environment: Deployments recorded there by other workflows (a
+  sidecar, a proxy) no longer count. If GitHub cannot list its runs, the environment shows `unknown` and the reason.
 
 A commit is read while someone asks about it: 15 minutes after a `state`, and for as long as a `wait` runs plus 10
 minutes after it ends. A poll reads at most 50 commits, those just asked about and those still running first, so a
@@ -201,6 +203,9 @@ clone_roots = ["~/code"]                      # clones under here become repo ni
 [aliases]
 api = "acme/api"                              # nickname -> owner/repo, or the name of a local clone
 web = "acme/web-app"
+
+[deploy_workflows."acme/web-app"]             # for a deploy workflow that records no GitHub Deployment
+production = "deploy_production.yml"          # environment -> workflow file in .github/workflows
 
 [done]
 merge_states = ["CLEAN", "HAS_HOOKS"]         # merge states that count as mergeable for `done`

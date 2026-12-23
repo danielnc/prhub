@@ -2,7 +2,7 @@
 //! agents are waiting on; every `discover_every` seconds also one search for new open PRs. Agents read the files this
 //! writes; they never call GitHub themselves.
 
-use crate::commits::{self, CommitRef, RunStates};
+use crate::commits::{self, CommitRef, DeployRun, RunStates};
 use crate::conditions::{fingerprint, summary};
 use crate::github::{Api, CONCURRENCY, GhError, GitHub, parallel};
 use crate::refs::{self, PrRef};
@@ -281,9 +281,11 @@ impl Daemon {
             let rec = store::read_commit(&r);
             let settled = rec.as_ref().is_some_and(|x| {
                 x.missing
-                    || x.summary
-                        .as_ref()
-                        .is_some_and(|s| matches!(commits::rollup(s, None).0.as_deref(), Some("SUCCESS" | "FAILURE")))
+                    || x.summary.as_ref().is_some_and(|s| {
+                        // a deploy that may contain it is running: keep reading, so its end is seen within a poll
+                        matches!(commits::rollup(s, None).0.as_deref(), Some("SUCCESS" | "FAILURE"))
+                            && !s.envs.values().any(|e| e.deploying)
+                    })
             });
             let fetched = rec.as_ref().map(|x| x.fetched_at).unwrap_or(0) as f64;
             let asked = watch.last_asked.unwrap_or(0) as f64;
@@ -344,11 +346,45 @@ impl Daemon {
                 )?,
             }
         }
+        // Repositories whose deploy workflow is named in the config: its runs, asked once per repository and environment,
+        // replace the Deployments of that environment. They carry their own state, so they need no run_state call.
+        let mut lists: Vec<(String, String, String, String)> = Vec::new();
+        for (r, _, _) in &items {
+            for (env, file) in self.cfg.deploy_workflows_for(&r.owner, &r.repo) {
+                let job = (r.owner.clone(), r.repo.clone(), env, file);
+                if !lists.contains(&job) {
+                    lists.push(job);
+                }
+            }
+        }
+        let answers = parallel(&lists, CONCURRENCY, |(o, r, _, file)| api.deploy_runs(o, r, file, token));
+        let mut deploy_states = RunStates::new();
+        for ((o, r, env, file), answer) in lists.iter().zip(answers) {
+            let runs: Result<Vec<DeployRun>, String> = match answer {
+                Ok(runs) => {
+                    deploy_states.extend(runs.iter().map(|x| (x.id.clone(), (x.status.clone(), x.conclusion.clone()))));
+                    Ok(runs)
+                }
+                Err(e) if e.rate_limited => return Err(e.into()),
+                Err(e) => {
+                    log(&format!("cannot read the deploy runs of {o}/{r} ({file}): {}", e.msg));
+                    Err(e.msg)
+                }
+            };
+            for (_, _, s) in items.iter_mut().filter(|(c, _, _)| c.owner == *o && c.repo == *r) {
+                commits::use_deploy_runs(s, env, &runs);
+            }
+        }
+        let own_states = |s: &commits::CommitSummary| -> RunStates {
+            let mut states = commits::own_runs(s);
+            states.extend(deploy_states.clone());
+            states
+        };
         // A deployment counts once the workflow run that made it has finished; this commit's runs came with it. The
         // other runs are asked about all at once, CONCURRENCY at a time, each at most once per poll.
         let mut asks: Vec<(String, String, String)> = Vec::new();
         for (r, _, s) in &items {
-            for run in commits::unknown_runs(s, &commits::own_runs(s)) {
+            for run in commits::unknown_runs(s, &own_states(s)) {
                 let job = (r.owner.clone(), r.repo.clone(), run);
                 if known(&seen, &format!("{}/{}#{}", job.0, job.1, job.2)).is_none() && !asks.contains(&job) {
                     asks.push(job);
@@ -366,7 +402,7 @@ impl Daemon {
             }
         }
         for (r, _, s) in items.iter_mut() {
-            let mut states: RunStates = commits::own_runs(s);
+            let mut states: RunStates = own_states(s);
             for run in commits::unknown_runs(s, &states) {
                 if let Some(st) = known(&seen, &format!("{}/{}#{run}", r.owner, r.repo)) {
                     states.insert(run, st);
@@ -643,6 +679,7 @@ mod tests {
         commit_errors: HashSet<CommitRef>,
         contains: Option<Result<bool, GhError>>,
         run: Option<Result<RunState, GhError>>,
+        deploy_runs: Option<Result<Vec<DeployRun>, GhError>>,
         token: Option<Result<String, GhError>>,
         discover_error: Option<GhError>,
         rate: Value,
@@ -717,6 +754,11 @@ mod tests {
             let mut f = self.get();
             *f.calls.entry("run").or_default() += 1;
             f.run.clone().unwrap_or(Ok((Some("COMPLETED".into()), Some("SUCCESS".into()))))
+        }
+        fn deploy_runs(&self, _o: &str, _r: &str, _w: &str, _t: &str) -> Result<Vec<DeployRun>, GhError> {
+            let mut f = self.get();
+            *f.calls.entry("deploy_runs").or_default() += 1;
+            f.deploy_runs.clone().unwrap_or(Ok(vec![]))
         }
     }
 
@@ -927,6 +969,42 @@ mod tests {
         due_again(&r);
         ok(&mut d);
         assert_eq!(gh.calls("contains"), 1); // remembered per deployment
+    }
+
+    #[test]
+    fn a_configured_deploy_workflow_decides_and_its_end_is_seen_on_the_next_poll() {
+        let (_iso, gh, mut d) = setup();
+        let workflows = std::collections::BTreeMap::from([("production".to_string(), "deploy.yml".to_string())]);
+        d.cfg.deploy_workflows.insert("Acme/api".into(), workflows);
+        let r = CommitRef::new("acme", "api", "aaaaaaa");
+        let other = CommitRef::new("acme", "api", "ccccccc");
+        store::add_commit_watch(&r, "cli", store::STATE_KEEP).unwrap();
+        store::add_commit_watch(&other, "cli", store::STATE_KEEP).unwrap();
+        // another service's Deployment of this very commit, which must not count
+        let sidecar = (OID, "production", "2026-10-12T00:30:00Z", "SUCCESS", None);
+        gh.get().commits.insert(r.clone(), node_at(OID, &[suite("CI")], &[], &[sidecar], "2026-10-11T08:00:00Z"));
+        let run = |status: &str, conclusion: Option<&str>| DeployRun {
+            id: "9".into(),
+            sha: LATER.into(),
+            at: "2026-10-12T01:00:00Z".into(),
+            status: Some(status.into()),
+            conclusion: conclusion.map(String::from),
+        };
+        let production = |r: &CommitRef| store::read_commit(r).unwrap().summary.unwrap().envs["production"].clone();
+        gh.get().deploy_runs = Some(Ok(vec![run("IN_PROGRESS", None)]));
+        ok(&mut d);
+        assert!(production(&r).deploying && production(&r).live == Some(false) && production(&r).this.is_none());
+        assert_eq!((gh.calls("deploy_runs"), gh.calls("run"), gh.calls("contains")), (1, 0, 0)); // once for both commits
+        gh.get().deploy_runs = Some(Ok(vec![run("COMPLETED", Some("SUCCESS"))]));
+        ok(&mut d); // no due_again: a commit with a deploy running is read every poll
+        assert_eq!(production(&r).live, Some(true));
+        gh.get().deploy_runs = Some(Err(GhError::new("deploy.yml HTTP 404")));
+        due_again(&r);
+        ok(&mut d);
+        assert_eq!((production(&r).live, production(&r).unknown.as_deref()), (None, Some("deploy.yml HTTP 404")));
+        gh.get().deploy_runs = Some(Err(GhError { rate_limited: true, ..GhError::new("limit") }));
+        due_again(&r);
+        assert!(matches!(d.poll(), Err(PollError::GitHub(e)) if e.rate_limited));
     }
 
     #[test]

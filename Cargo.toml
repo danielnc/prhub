@@ -1,6 +1,6 @@
 [package]
 name = "prhub"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 description = "One GitHub poller for many coding agents: they wait on local PR, CI and deploy state instead of each polling the API"
